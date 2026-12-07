@@ -87,6 +87,15 @@ data/wardrobe/uploads/
 *.tar.bz2
 *.tar.xz
 
+# ── Fashionpedia runtime artifacts — download separately ─────────────────────
+*.saved_model
+*.pb
+*.ckpt
+*.ckpt.index
+*.ckpt.data-*
+fashionpedia/checkpoints/
+fashionpedia/saved_model/
+
 # ── Logs ────────────────────────────────────────────────────
 *.log
 logs/

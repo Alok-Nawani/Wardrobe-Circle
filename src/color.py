@@ -156,10 +156,15 @@ def _closest_named_colour(rgb: tuple[float, float, float]) -> str:
 
 def _load_image(source: Union[str, Path, bytes, Image.Image]) -> Image.Image:
     if isinstance(source, Image.Image):
-        return source.convert("RGB")
-    if isinstance(source, bytes):
-        return Image.open(io.BytesIO(source)).convert("RGB")
-    return Image.open(str(source)).convert("RGB")
+        image = source
+    elif isinstance(source, bytes):
+        image = Image.open(io.BytesIO(source))
+    else:
+        image = Image.open(str(source))
+
+    if image.mode in ("RGBA", "LA") or "transparency" in image.info:
+        return image.convert("RGBA")
+    return image.convert("RGB")
 
 
 def _centre_crop(img: Image.Image, fraction: float = 0.6) -> Image.Image:
@@ -219,15 +224,20 @@ def extract_colors(
     }
     """
     img = _load_image(source)
+    has_transparency = img.mode == "RGBA" and img.getchannel("A").getextrema()[0] < 255
 
-    # 1. Centre-crop to focus on clothing region
-    img = _centre_crop(img, fraction=centre_crop_fraction)
+    if has_transparency:
+        img.thumbnail((256, 256), Image.LANCZOS)
+        rgba = np.asarray(img)
+        pixels = rgba[rgba[:, :, 3] > 0, :3]
+    else:
+        # Preserve the established center-crop behavior for ordinary images.
+        img = _centre_crop(img.convert("RGB"), fraction=centre_crop_fraction)
+        img.thumbnail((256, 256), Image.LANCZOS)
+        pixels = np.asarray(img).reshape(-1, 3)
 
-    # 2. Resize so K-Means is fast (max 256px on the longest side)
-    img.thumbnail((256, 256), Image.LANCZOS)
-
-    # 3. Flatten to pixel array
-    pixels = np.array(img).reshape(-1, 3)  # (N, 3) uint8
+    if not len(pixels):
+        raise ValueError("Image contains no visible pixels.")
 
     # 4. Optionally filter near-white/black background pixels
     if filter_background:

@@ -243,6 +243,52 @@ class SimilarResponse(BaseModel):
     results: list[SimilarItem]
     index_size: int
 
+
+class FashionpediaDetection(BaseModel):
+    id: int
+    bbox: list[float]
+    category_id: Optional[int] = None
+    category_name: Optional[str] = None
+    wardrobe_category: str
+    confidence: float
+    localized_attributes: list[object] = []
+    crop_base64: str
+    mask_base64: Optional[str] = None
+
+
+class FashionpediaDetectionResponse(BaseModel):
+    available: bool
+    original_width: int
+    original_height: int
+    detections: list[FashionpediaDetection]
+    model_note: str
+
+
+class FashionpediaCropAnalysisRequest(BaseModel):
+    crop_base64: str
+    category_override: Optional[str] = None
+    n_colors: int = 3
+
+
+class FashionpediaSaveItem(BaseModel):
+    crop_base64: str
+    category: str
+    dominant_color: Optional[str] = None
+    dominant_hex: Optional[str] = None
+    color_palette: list[str] = []
+    color_distribution: list[dict] = []
+    attributes: dict = {}
+    confidence: Optional[float] = None
+
+
+class FashionpediaSaveRequest(BaseModel):
+    items: list[FashionpediaSaveItem]
+
+
+class FashionpediaSaveResponse(BaseModel):
+    saved: list[dict]
+    count: int
+
 class HealthResponse(BaseModel):
     status: str
     model_loaded: bool
@@ -667,6 +713,186 @@ def _record_to_response(record: dict, base_url: str = "") -> dict:
     }
 
 
+@app.get("/fashionpedia/status", summary="[Fashionpedia] Check segmentation runtime availability")
+async def fashionpedia_status():
+    return _fp_detector.status()
+
+
+@app.post("/fashionpedia/detect", response_model=FashionpediaDetectionResponse,
+          summary="[Fashionpedia] Detect and isolate garments in a photograph")
+async def fashionpedia_detect(file: UploadFile = File(..., description="Clothing photograph (JPEG or PNG)")):
+    status = _fp_detector.status()
+    if not status.get("available"):
+        detail = status.get("error") or "Local garment segmentation model is unavailable."
+        raise HTTPException(status_code=503, detail=detail)
+
+    contents = await file.read()
+    try:
+        image = _fp_decode_upload(contents)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid image: {type(exc).__name__}")
+
+    try:
+        detections = _fp_detector.detect(image)
+    except FashionpediaResponseError as exc:
+        raise HTTPException(status_code=500, detail=f"Local segmentation model returned invalid output: {exc}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Local garment detection failed: {type(exc).__name__}")
+
+    if not detections:
+        return FashionpediaDetectionResponse(
+            available=True,
+            original_width=image.width,
+            original_height=image.height,
+            detections=[],
+            model_note="No garments passed the local model confidence threshold.",
+        )
+
+    response_detections = []
+    for detection in detections:
+        if detection.category == "Unknown":
+            continue
+        if detection.mask is None:
+            raise HTTPException(
+                status_code=500,
+                detail="Local model returned a garment without a segmentation mask; refusing bbox-only crop fallback.",
+            )
+        try:
+            mask = _fp_decode_mask(detection.mask, image.width, image.height)
+            crop, bounds = _fp_extract_mask_crop(image, mask)
+            mask_base64 = _fp_encode_png(mask)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Local segmentation mask could not be decoded or applied: {type(exc).__name__}",
+            )
+
+        response_detections.append(FashionpediaDetection(
+            id=len(response_detections),
+            bbox=detection.bbox,
+            category_id=detection.category_id,
+            category_name=detection.category_name,
+            wardrobe_category=detection.category,
+            confidence=detection.confidence,
+            localized_attributes=detection.attributes,
+            crop_base64=_fp_encode_png(crop),
+            mask_base64=mask_base64,
+        ))
+
+    if not response_detections:
+        return FashionpediaDetectionResponse(
+            available=True,
+            original_width=image.width,
+            original_height=image.height,
+            detections=[],
+            model_note="Garments were detected, but none could be isolated into a valid crop.",
+        )
+
+    return FashionpediaDetectionResponse(
+        available=True,
+        original_width=image.width,
+        original_height=image.height,
+        detections=response_detections,
+        model_note="Local Fashionpedia-13 detections are mapped to the Wardrobe Circle categories.",
+    )
+
+
+@app.post("/fashionpedia/analyze-crop", summary="[Fashionpedia] Analyze one isolated garment crop")
+async def fashionpedia_analyze_crop(request: FashionpediaCropAnalysisRequest):
+    _require_model()
+    try:
+        crop = _fp_decode_base64(request.crop_base64, preserve_alpha=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid crop image: {type(exc).__name__}")
+
+    inference_crop = Image.new("RGBA", crop.size, (244, 242, 237, 255))
+    inference_crop.alpha_composite(crop)
+    inference_crop = inference_crop.convert("RGB")
+
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+            temp_path = tmp.name
+            inference_crop.save(temp_path, format="JPEG")
+
+        result = _fp_analyze_crop(
+            image=crop,
+            model=_model,
+            class_names=_class_names,
+            device=_device,
+            temp_path=temp_path,
+            meta_index=_meta_index,
+            n_colors=max(1, min(request.n_colors, 8)),
+            top_k=3,
+        )
+
+        valid_categories = {"Tops", "Bottoms", "Dresses", "Outerwear", "Footwear", "Accessories"}
+        if request.category_override:
+            override = request.category_override.strip()
+            if override not in valid_categories:
+                raise HTTPException(status_code=400, detail=f"Invalid category override: {override}")
+            result["is_manual_override"] = override != result["category"]
+            result["category"] = override
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Garment crop analysis failed: {type(exc).__name__}")
+    finally:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass
+
+    if _extractor is None:
+        raise HTTPException(status_code=503, detail="EfficientNet embedding extractor is not loaded.")
+    try:
+        _extractor.extract(inference_crop)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Garment embedding generation failed: {type(exc).__name__}")
+
+    result["embedding_generated"] = True
+    return result
+
+
+@app.post("/fashionpedia/save", response_model=FashionpediaSaveResponse,
+          summary="[Fashionpedia] Save selected detected garments to the wardrobe")
+async def fashionpedia_save(request: FashionpediaSaveRequest):
+    if not request.items:
+        raise HTTPException(status_code=400, detail="No garments selected.")
+
+    valid_categories = {"Tops", "Bottoms", "Dresses", "Outerwear", "Footwear", "Accessories"}
+    saved = []
+    for item in request.items:
+        if item.category not in valid_categories:
+            raise HTTPException(status_code=400, detail=f"Invalid category: {item.category}")
+        try:
+            crop = _fp_decode_base64(item.crop_base64, preserve_alpha=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid crop image: {type(exc).__name__}")
+
+        buffer = io.BytesIO()
+        crop.save(buffer, format="PNG")
+        attributes = dict(item.attributes)
+        if item.confidence is not None:
+            attributes["confidence"] = item.confidence
+
+        record = _wdb.add_item(
+            image_bytes=buffer.getvalue(),
+            image_ext=".png",
+            category=item.category,
+            confidence=item.confidence,
+            dominant_color=item.dominant_color or "unknown",
+            dominant_hex=item.dominant_hex or "#000000",
+            color_palette=item.color_palette,
+            color_distribution=item.color_distribution,
+            attributes=attributes,
+        )
+        saved.append(_record_to_response(record))
+
+    return FashionpediaSaveResponse(saved=saved, count=len(saved))
+
+
 @app.post(
     "/wardrobe/items",
     summary="[Wardrobe] Upload and analyze a clothing image, save to wardrobe",
@@ -674,12 +900,14 @@ def _record_to_response(record: dict, base_url: str = "") -> dict:
 )
 async def wardrobe_add_item(
     file: UploadFile = File(..., description="Clothing image (JPEG or PNG)"),
+    category: Optional[str] = Form(None, description="User-confirmed category override"),
     n_colors: int = Query(default=3, ge=1, le=8),
 ):
     """
     Analyzes the uploaded clothing image (Phase 1 + Phase 2) and saves the
     result as a persistent wardrobe item.
 
+    Allows user to provide a manual category override.
     Returns the saved item record including image_url.
     """
     _require_model()
@@ -743,12 +971,33 @@ async def wardrobe_add_item(
     finally:
         os.unlink(tmp_path)
 
+    # Determine final category (model prediction or user override)
+    valid_categories = {"Tops", "Bottoms", "Dresses", "Outerwear", "Footwear", "Accessories"}
+    final_category = pred["category"]
+    is_override = False
+
+    if category and category.strip():
+        req_cat = category.strip()
+        if req_cat in valid_categories:
+            final_category = req_cat
+            is_override = (req_cat != pred["category"])
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid category '{req_cat}'. Valid: {sorted(valid_categories)}"
+            )
+
+    # Preserve predicted category and confidence for auditability and model evaluation
+    attr["predicted_category"] = pred["category"]
+    attr["confidence"] = pred["confidence"]
+    attr["is_manual_override"] = is_override
+
     # Persist
     try:
         record = _wdb.add_item(
             image_bytes=contents,
             image_ext=ext,
-            category=pred["category"],
+            category=final_category,
             confidence=pred["confidence"],
             dominant_color=color_result["dominant_color"],
             dominant_hex=color_result["dominant_hex"],

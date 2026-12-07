@@ -23,11 +23,15 @@ import { apiGet, apiPostForm, apiDelete } from './client.js';
 /**
  * Upload an image, analyze it, and save to wardrobe.
  * @param {File} file
+ * @param {string|null} categoryOverride
  * @returns {Promise<WardrobeItem>}
  */
-export async function addWardrobeItem(file) {
+export async function addWardrobeItem(file, categoryOverride = null) {
   const form = new FormData();
   form.append('file', file);
+  if (categoryOverride) {
+    form.append('category', categoryOverride);
+  }
   return apiPostForm('/wardrobe/items', form);
 }
 

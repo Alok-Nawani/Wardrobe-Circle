@@ -208,7 +208,15 @@ The only variable needed:
 VITE_API_BASE_URL=http://localhost:8000
 ```
 
-**Backend**: No environment variables are required for the current implementation. The root `.env.example` is a placeholder for future configuration (e.g. a database URL or secret key).
+**Backend**: The local garment-segmentation model is disabled until its checkpoint is downloaded:
+
+```
+FASHIONPEDIA_MODEL_PATH=fashionpedia/checkpoints/yolov8s-fashionpedia-13-seg.pt
+FASHIONPEDIA_MIN_SCORE=0.20
+FASHIONPEDIA_IMAGE_SIZE=832
+```
+
+The segmentation stage runs locally with Ultralytics and PyTorch. It does not call Colab, ngrok, or a remote inference service. On Apple Silicon, the detector selects MPS when available and otherwise uses CUDA or CPU.
 
 ---
 
@@ -305,6 +313,59 @@ data/polyvore/fashion_compatibility_prediction.txt  (516 KB)
 ```
 
 ---
+
+## Local Garment Segmentation
+
+Wardrobe Circle runs a local YOLOv8s instance-segmentation model before the existing EfficientNet-B0 analysis:
+
+```text
+Photograph -> local Fashionpedia-13 model -> garment masks/crops -> EfficientNet-B0
+           -> colour extraction -> metadata -> embedding -> wardrobe save
+```
+
+The integration is implemented in `src/fashionpedia/` and exposes:
+
+- `GET /fashionpedia/status`
+- `POST /fashionpedia/detect`
+- `POST /fashionpedia/analyze-crop`
+- `POST /fashionpedia/save`
+
+On the existing Add Clothing page, users can review detected crops and masks, select garments, and save them through the current wardrobe workflow. An empty detection result does not create a wardrobe item.
+
+### Download the local checkpoint
+
+The MIT-licensed `Samuel77/YOLOv8s-seg-fashionpedia` checkpoint is 23.9 MB. Download it once into the already-ignored local model directory:
+
+```bash
+mkdir -p fashionpedia/checkpoints
+curl --fail --location --show-error \
+  'https://huggingface.co/Samuel77/YOLOv8s-seg-fashionpedia/resolve/main/weights/fp13_from_df2/best.pt' \
+  --output fashionpedia/checkpoints/yolov8s-fashionpedia-13-seg.pt
+```
+
+By default the backend loads `fashionpedia/checkpoints/yolov8s-fashionpedia-13-seg.pt`. To use another local path, set `FASHIONPEDIA_MODEL_PATH`. `FASHIONPEDIA_MIN_SCORE`, `FASHIONPEDIA_IMAGE_SIZE`, and `FASHIONPEDIA_NMS_IOU` tune the confidence threshold, inference size, and box-NMS IoU (defaults: `0.20`, `832`, and `0.50`). After inference, near-identical instance masks are deduplicated while retaining the higher-confidence detection; distinct masks are not merged or altered. The checkpoint's 13 verified labels are shirts/blouses, tops, sweaters, cardigans, jackets, coats, pants, shorts, skirts, dresses, jumpsuits, shoes, and bags/wallets; these map by label name to the six existing wardrobe categories.
+
+**Known limitations:** This is an experimental small model, not the official full Fashionpedia model. Its published model card does not provide an independently verified arbitrary-background score. Its label set includes bags but not most accessories (for example hats, scarves, or watches). In supplied synthetic scenes, it still misses most garments on racks and all garments in a crowded closet; some categories are misclassified, and it can produce false positives. Mask deduplication removes only near-identical predictions; it cannot split masks that combine neighboring garments. These synthetic checks do not establish reliable arbitrary-background detection on real photographs.
+
+### Garment category mapping
+
+The local checkpoint's 13 labels map to the existing `Tops`, `Bottoms`, `Dresses`, `Outerwear`, `Footwear`, and `Accessories` categories by label name. Bags/wallets map to `Accessories`; unsupported garment types are not emitted as detections. EfficientNet-B0 continues to classify each isolated crop through the existing pipeline.
+
+### Testing Fashionpedia integration
+
+```bash
+python3 -m pytest -q tests/test_fashionpedia_integration.py
+```
+
+Direct standalone tests:
+
+```bash
+.venv/bin/python tests/test_color.py
+.venv/bin/python tests/test_embeddings.py
+.venv/bin/python tests/test_phase3.py
+```
+
+The segmentation unit tests cover category mapping, local model output validation, masks, and crop extraction. Real-world background performance depends on representative input images and is not guaranteed by the model's training metrics.
 
 ## Running the Application
 
